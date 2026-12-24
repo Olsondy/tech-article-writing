@@ -1,0 +1,16 @@
+{
+  "name": "tech-article-writing-scripts",
+  "private": true,
+  "type": "module",
+  "description": "公众号预览与工作台脚本的依赖。项目里已装这些包时可以不装；否则在本目录执行 npm install。",
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "shiki": "3.13.0",
+    "unified": "11.0.5",
+    "yaml": "2.7.1"
+  }
+}

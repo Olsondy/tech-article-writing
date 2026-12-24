@@ -1,0 +1,4 @@
+node_modules/
+_wechat*.html
+.DS_Store
+.env
