@@ -137,47 +137,191 @@ function select(params) {
 
 const titleOf = (raw, f) => raw.match(/^title:\s*(.+)$/m)?.[1].trim().replace(/^(['"])(.*)\1$/, '$2') || path.basename(f)
 
-const side = (parts, key, tag) =>
-  parts.map((p) => (!p[key] ? '' : p.type === 'same' ? esc(p[key]) : `<${tag}>${esc(p[key])}</${tag}>`)).join('')
+/** 行首标记（标题、列表、引用）：决定这一行的样式，标记本身淡化显示 */
+function lineOf(text) {
+  const [, indent, mark] = text.match(/^(\s*)(#{1,6} |[-*+] |\d+[.)] |> ?)?/)
+  const type = !mark ? '' : mark[0] === '#' ? `h h${mark.trim().length}` : mark[0] === '>' ? 'quote' : 'item'
+  return { type, indent: Math.min(4, Math.floor(indent.length / 2)), lead: mark ? indent.length + mark.length : 0 }
+}
+
+/** 逐字标出行内样式：m 语法标记，c 行内代码，b 粗体，l 链接文字 */
+function inlineStyles(text, lead) {
+  const styles = new Array(text.length).fill('')
+  const fill = (from, to, s) => {
+    for (let i = from; i < to; i++) if (!styles[i]) styles[i] = s
+  }
+  fill(0, lead, 'm lead')
+  for (const { 0: s, index: i } of text.matchAll(/`[^`]+`/g)) {
+    fill(i, i + 1, 'm')
+    fill(i + 1, i + s.length - 1, 'c')
+    fill(i + s.length - 1, i + s.length, 'm')
+  }
+  for (const { 0: s, 1: label, index: i } of text.matchAll(/!?\[([^\]]*)\]\([^)]*\)/g)) {
+    const at = i + s.indexOf('[') + 1
+    fill(i, at, 'm')
+    fill(at, at + label.length, 'l')
+    fill(at + label.length, i + s.length, 'm')
+  }
+  for (const { 0: s, index: i } of text.matchAll(/\*\*[^*]+\*\*/g)) {
+    fill(i, i + 2, 'm')
+    fill(i + 2, i + s.length - 2, 'b')
+    fill(i + s.length - 2, i + s.length, 'm')
+  }
+  return styles
+}
+
+/** 一栏里的一段。保留 Markdown 原文，只加样式，这样语法上的改动也看得见 */
+function renderSide(parts, key, tag, kind) {
+  const chunks = parts.filter((p) => p[key])
+  if (kind === 'code' || kind === 'meta')
+    return `<pre>${chunks.map((p) => (p.type === 'same' ? esc(p[key]) : `<${tag}>${esc(p[key])}</${tag}>`)).join('')}</pre>`
+
+  const text = chunks.map((p) => p[key]).join('')
+  const changed = chunks.flatMap((p) => new Array(p[key].length).fill(p.type !== 'same'))
+  const isTable = text.split('\n').every((line) => /^\|.*\|\s*$/.test(line))
+  let at = 0
+  const lines = text.split('\n').map((line) => {
+    const { type, indent, lead } = isTable ? { type: '', indent: 0, lead: 0 } : lineOf(line)
+    const styles = inlineStyles(line, lead)
+    const isBar = (i) => isTable && line[i] === '|' && line[i - 1] !== '\\'
+    let html = ''
+    for (let i = 0; i < line.length; ) {
+      let end = i + 1
+      if (isBar(i)) {
+        // 竖线用来分列，留在文本里但不显示
+        html += `${i ? '</span>' : ''}<span class="bar">|</span>${end < line.trimEnd().length ? '<span class="td">' : ''}`
+        i = end
+        continue
+      }
+      while (end < line.length && !isBar(end) && styles[end] === styles[i] && changed[at + end] === changed[at + i]) end++
+      const piece = styles[i] ? `<span class="${styles[i]}">${esc(line.slice(i, end))}</span>` : esc(line.slice(i, end))
+      html += changed[at + i] ? `<${tag}>${piece}</${tag}>` : piece
+      i = end
+    }
+    const isRule = isTable && /^[|\s:-]+$/.test(line) && !changed.slice(at, at + line.length).includes(true)
+    at += line.length + 1
+    return `<div class="line ${isRule ? 'rule' : type}"${indent ? ` style="--indent:${indent}"` : ''}>${html || '<br>'}</div>`
+  })
+  return isTable ? `<div class="table">${lines.join('')}</div>` : lines.join('')
+}
 
 function renderRow({ type, kind, parts }) {
-  const left = type === 'add' || type === 'move-to' ? '' : side(parts, 'del', 'del')
-  const right = type === 'remove' || type === 'move-from' ? '' : side(parts, 'ins', 'ins')
-  const note = { 'move-from': ['挪走了，内容在右栏别处', ''], 'move-to': ['', '从原文别处挪来'] }[type] ?? ['', '']
-  const cell = (n, html) => (html ? `<div>${n ? `<i>${n}</i>` : ''}${html}</div>` : '<div class="none"></div>')
-  return `<div class="row ${type} ${kind}">${cell(note[0], left)}${cell(note[1], right)}</div>`
+  const left = type === 'add' || type === 'move-to' ? '' : renderSide(parts, 'del', 'del', kind)
+  const right = type === 'remove' || type === 'move-from' ? '' : renderSide(parts, 'ins', 'ins', kind)
+  const [noteLeft, noteRight] = { 'move-from': ['挪走了，内容在右栏别处', ''], 'move-to': ['', '从原文别处挪来'] }[type] ?? ['', '']
+  const cell = (note, html) => (html ? `<div class="cell">${note ? `<p class="note">${note}</p>` : ''}${html}</div>` : '<div class="cell none"></div>')
+  return `<div class="row ${type} ${kind}">${cell(noteLeft, left)}${cell(noteRight, right)}</div>`
+}
+
+/** 连续没改动的段落之间插一行说明，只在「只看改动」时显示 */
+function renderRows(rows) {
+  let same = 0
+  const gap = () => {
+    const html = same ? `<p class="gap">${same} 段没有改动</p>` : ''
+    same = 0
+    return html
+  }
+  return (
+    rows
+      .map((row) => {
+        if (row.type !== 'same') return gap() + renderRow(row)
+        same++
+        return renderRow(row)
+      })
+      .join('') + gap()
+  )
 }
 
 function renderCheck(before, after) {
   const bad = checkProtected(before, after).filter((c) => c.lost.length || c.added.length)
-  if (!bad.length) return '<p class="check ok">front-matter、代码、链接、数字都没变</p>'
-  const list = (label, xs) => (xs.length ? `${label}${xs.slice(0, 8).map((x) => `<code>${esc(x.length > 60 ? `${x.slice(0, 60)}…` : x)}</code>`).join(' ')}${xs.length > 8 ? ` 等 ${xs.length} 处` : ''}` : '')
-  return `<div class="check warn"><b>这些内容有变化，请核对</b><ul>${bad.map((c) => `<li>${c.label}：${[list('少了 ', c.lost), list('多了 ', c.added)].filter(Boolean).join('；')}</li>`).join('')}</ul></div>`
+  if (!bad.length) return '<span class="check ok">文章信息、代码、链接、数字都没变</span>'
+  const list = (label, xs) =>
+    xs.length
+      ? `<dd><b>${label}</b>${xs.slice(0, 8).map((x) => `<code>${esc(x.length > 60 ? `${x.slice(0, 60)}…` : x)}</code>`).join(' ')}${xs.length > 8 ? ` 等 ${xs.length} 处` : ''}</dd>`
+      : ''
+  return `<details class="check"><summary>需核对：${bad.map((c) => c.label).join('、')}</summary><dl>${bad.map((c) => `<dt>${c.label}</dt>${list('少了', c.lost)}${list('多了', c.added)}`).join('')}</dl></details>`
 }
 
 const CSS = `
-*{box-sizing:border-box}body{margin:0;font:16px/1.8 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#22272e;background:#f3f4f6;display:grid;grid-template-columns:270px minmax(0,1fr)}
-nav{position:sticky;top:0;height:100vh;overflow:auto;background:#fff;border-right:1px solid #dde1e5;padding:16px 10px}nav h1{font-size:15px;margin:0 8px 10px}
-nav a{display:block;padding:7px 8px;border-radius:6px;color:inherit;text-decoration:none;font-size:14px;line-height:1.5}nav a small{display:block;color:#5b6570;font-size:12px;overflow-wrap:anywhere}nav a:hover,nav a:focus-visible{background:#eceff2}nav a[aria-current]{background:#dfe7f5}
-main{padding:0 20px 60px;max-width:1500px;width:100%}.top{position:sticky;top:0;z-index:1;background:#f3f4f6;padding:12px 0 8px}h2{font-size:19px;line-height:1.4;margin:0 0 6px}
-.legend{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:14px}.legend span{padding:1px 8px;border-radius:4px}.legend label{margin-left:auto}
-.check{font-size:14px;margin:8px 0;padding:8px 14px;border-radius:6px;overflow-wrap:anywhere}.ok{background:#e2f5e7;color:#0d5426}.warn{background:#fff0d0;color:#6b4400}.check ul{margin:4px 0 0;padding-left:20px}.check code{background:#fff8;padding:0 4px}
-.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-bottom:8px}.row>div{background:#fff;border-radius:6px;padding:9px 16px;white-space:pre-wrap;overflow-wrap:anywhere;border-left:5px solid transparent}.row>.none{background:none}
-.same>div{color:#6b7480}.change>div:first-child,.remove>div:first-child{border-color:#d92d20}.change>div:last-child,.add>div:last-child{border-color:#12873d}
-.move-from>div:first-child,.move-to>div:last-child{border-color:#2563eb;background:#e3edff}.heading>div{font-size:18px;font-weight:600}.code>div,.meta>div{font:13px/1.7 Menlo,Consolas,monospace}
-i{display:block;font-style:normal;font-size:13px;font-weight:600;color:#1d4ed8}del,.d{background:#ffb8b0;color:#7a130b}del{text-decoration:line-through}ins,.a{background:#9be8b0;color:#06421b;text-decoration:none}.m{background:#c7dbff;color:#1d4ed8}
-body.only .same{display:none}select{font:inherit;padding:2px 6px;border:1px solid #c5ccd3;border-radius:6px;background:#fff}.pick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:8px;font-size:14px}
-.empty{margin-top:20vh;text-align:center;color:#5b6570}
-@media(max-width:900px){body{display:block}nav{position:static;height:auto;max-height:35vh;border:0}main{padding:0 12px 40px}.top{position:static}.row{grid-template-columns:1fr;gap:3px}.row>.none,.same>div:last-child{display:none}}`
+:root{color-scheme:light dark;--desk:#eceef0;--paper:#fff;--ink:#1f2429;--soft:#656e78;--faint:#7b848e;--line:#dfe3e7;--hover:#e1e4e8;--accent:#2f5bd0;
+--del:#ffdcd6;--del-ink:#8c1d12;--del-bar:#d9503f;--ins:#c9f0d3;--ins-ink:#0c4a22;--ins-bar:#2c9a4f;--move:#e6edff;--move-bar:#5b82e6;--warn:#fff1d2;--warn-ink:#6d4700;--code:#f1f3f5}
+@media(prefers-color-scheme:dark){:root{--desk:#121417;--paper:#1b1e22;--ink:#dde1e6;--soft:#9aa3ad;--faint:#8a939d;--line:#2d3238;--hover:#262a30;--accent:#8fb0ff;
+--del:#54241f;--del-ink:#ffc9c1;--del-bar:#e06a5a;--ins:#1b4a2b;--ins-ink:#bff0cd;--ins-bar:#45b86a;--move:#222d47;--move-bar:#6f93f0;--warn:#443512;--warn-ink:#ffdf9a;--code:#262a30}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--desk);display:grid;grid-template-columns:264px minmax(0,1fr)}
+button,select,summary{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+nav{position:sticky;top:0;height:100vh;overflow:auto;padding:22px 12px}
+nav h1{font-size:13px;font-weight:600;color:var(--soft);margin:0 12px 10px}
+nav a{display:block;padding:9px 12px;border-radius:8px;color:inherit;text-decoration:none;line-height:1.5}
+nav a+a{margin-top:2px}nav a:hover{background:var(--hover)}nav a[aria-current]{background:var(--paper);font-weight:600;box-shadow:0 1px 2px #0000001a}
+nav small{display:block;margin-top:2px;font-size:12px;font-weight:400;color:var(--soft)}
+main{padding:0 24px 80px 8px;max-width:1560px;width:100%}
+.jump{display:none}
+.top{position:sticky;top:0;z-index:2;background:var(--desk);padding:18px 0 0}
+h2{font-size:22px;line-height:1.35;letter-spacing:-.01em;margin:0 0 12px;text-wrap:balance}
+.tools{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin-bottom:12px}
+.steps{display:flex;align-items:center;gap:6px}.steps output{min-width:62px;text-align:center;font-variant-numeric:tabular-nums}
+.steps button{width:30px;height:30px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}.steps button:hover{background:var(--hover)}.steps button:disabled{opacity:.4;cursor:default}
+.key{display:flex;gap:14px;color:var(--soft)}.key span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;background:var(--c)}
+.tools label{display:flex;align-items:center;gap:6px;cursor:pointer}.tools input{accent-color:var(--accent);margin:0}
+.check{position:relative}.check.ok{color:var(--soft)}.check.ok::before{content:"✓ ";color:var(--ins-bar);font-weight:700}
+.check summary{list-style:none;padding:3px 12px;border-radius:99px;background:var(--warn);color:var(--warn-ink)}.check summary::-webkit-details-marker{display:none}
+.check dl{position:absolute;left:0;top:calc(100% + 8px);width:min(520px,86vw);max-height:60vh;overflow:auto;margin:0;padding:14px 18px;background:var(--paper);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px #0003;overflow-wrap:anywhere}
+.check dt{font-weight:600}.check dt:not(:first-child){margin-top:12px}.check dd{margin:4px 0 0;color:var(--soft)}.check dd b{font-weight:400;margin-right:8px}.check code{color:var(--ink);background:var(--code);padding:1px 6px;border-radius:4px}
+.pick,.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.pick{background:var(--paper);border:1px solid var(--line);border-radius:12px 12px 0 0}
+.pick label{padding:7px 24px}.pick label+label{border-left:1px solid var(--line)}
+.pick select{max-width:100%;padding:3px 6px;margin-left:-6px;border:0;border-radius:6px;background:var(--paper);font-weight:600}.pick select:hover{background:var(--hover)}
+.sheet{background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat var(--paper);border:1px solid var(--line);border-top:0;border-radius:0 0 12px 12px;padding:14px 0 30px;font-size:16px;line-height:1.85}
+.cell{position:relative;padding:7px 28px;overflow-wrap:anywhere;min-width:0}
+.change>.cell::before,.remove>.cell:first-child::before,.add>.cell:last-child::before,.move-from>.cell:first-child::before,.move-to>.cell:last-child::before{content:"";position:absolute;left:10px;top:10px;bottom:10px;width:3px;border-radius:3px;background:var(--bar)}
+.cell:first-child{--bar:var(--del-bar)}.cell:last-child{--bar:var(--ins-bar)}.move-from>.cell,.move-to>.cell{--bar:var(--move-bar)}.none::before{display:none}
+.move-from>.cell:first-child,.move-to>.cell:last-child{background:var(--move)}
+.row.now>.cell:not(.none)::before{width:6px;left:8px}
+.note{margin:0;font-size:13px;color:var(--accent)}
+.line.item,.line.quote{margin-left:calc(var(--indent,0)*1.4em);padding-left:1.2em;text-indent:-1.2em}.item .lead{display:inline-block;min-width:1.2em;text-indent:0}.line.quote{color:var(--soft)}
+.line.h{font-weight:700;line-height:1.5}.h1,.h2{font-size:21px}.h3{font-size:18px}.heading>.cell{padding-top:24px}.heading>.cell::before{top:26px!important}
+.m{color:var(--faint);font-weight:400}.h .m{font-size:.75em}.b{font-weight:700}.l{color:var(--accent)}.c{font:.88em/1.6 ui-monospace,Menlo,Consolas,monospace}
+pre{margin:4px 0;font:13px/1.75 ui-monospace,Menlo,Consolas,"PingFang SC",monospace;background:var(--code);border-radius:8px;padding:12px 16px;overflow-x:auto;white-space:pre-wrap}
+.table{display:table;width:100%;margin:4px 0;font-size:14px;line-height:1.6}.table .line{display:table-row}.table .td{display:table-cell;padding:7px 14px 7px 0;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:break-word}.td .c{overflow-wrap:anywhere}.table .line:first-child .td{font-weight:600}.bar{position:absolute;opacity:0;font-size:0}.table .rule{display:none}
+.meta pre{color:var(--soft)}
+del,ins{border-radius:3px;padding:1px 0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+del{background:var(--del);color:var(--del-ink);text-decoration:line-through;text-decoration-color:color-mix(in srgb,currentColor 45%,transparent)}ins{background:var(--ins);color:var(--ins-ink);text-decoration:none}
+del span,ins span{color:inherit}
+.gap{display:none;margin:8px 28px;padding:6px 0;background:var(--paper);text-align:center;font-size:13px;color:var(--soft)}.only .same{display:none}.only .gap{display:block}
+.empty{grid-column:1/-1;margin-top:28vh;text-align:center;color:var(--soft);font-size:16px}
+@media(max-width:900px){body{display:block}nav{display:none}main{padding:0 0 40px}.jump{display:block;width:100%;margin-bottom:12px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);font-weight:600}h2{display:none}
+.top{position:static;padding:12px 12px 0}.pick{border-radius:12px 12px 0 0}.pick label{padding:7px 14px}.sheet{margin:0 12px;padding:8px 0 20px}.row{grid-template-columns:1fr}.cell{padding:6px 18px 6px 22px}.sheet{background:var(--paper)}.none,.same>.cell:last-child{display:none}}
+@media(prefers-reduced-motion:no-preference){nav a,button{transition:background-color .12s}}`
+
+const CLIENT = `
+const $=(s)=>document.querySelector(s),all=(s)=>[...document.querySelectorAll(s)];
+const go=(set)=>{const u=new URL(location);for(const k in set)u.searchParams.set(k,set[k]);location=u};
+const box=$('#only'),KEY='polish-only';
+if(box){
+  box.checked=localStorage.getItem(KEY)==='1';
+  const apply=()=>{document.body.classList.toggle('only',box.checked);localStorage.setItem(KEY,box.checked?'1':'0')};
+  box.onchange=apply;apply();
+  $('.jump').onchange=(e)=>{location='/?a='+encodeURIComponent(e.target.value)};
+  all('select[data-key]').forEach((s)=>s.onchange=()=>{const set={a:PAGE.file};all('select[data-key]').forEach((x)=>set[x.dataset.key]=x.value);go(set)});
+  const list=all('.row:not(.same):not(.move-from)'),out=$('.steps output');let at=-1;
+  const step=(d)=>{if(!list.length)return;list[at]?.classList.remove('now');at=at<0&&d<0?list.length-1:(at+d+list.length)%list.length;const row=list[at];row.classList.add('now');
+    const fixed=getComputedStyle($('.top')).position==='sticky'?$('.top').offsetHeight:0;
+    scrollTo({top:row.getBoundingClientRect().top+scrollY-fixed-(innerHeight-fixed)*.22});out.value=(at+1)+' / '+list.length};
+  $('#prev').onclick=()=>step(-1);$('#next').onclick=()=>step(1);
+  addEventListener('keydown',(e)=>{if(e.metaKey||e.ctrlKey||e.altKey||/^(SELECT|INPUT)$/.test(e.target.tagName))return;if(e.key==='j')step(1);if(e.key==='k')step(-1)});
+  addEventListener('click',(e)=>{const d=$('details.check');if(d&&!d.contains(e.target))d.open=false});
+}
+setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/api/state'+location.search);const s=await r.json();if(s.stamp!==PAGE.stamp)location.reload()}catch{}},2000);`
 
 function renderPage({ articles, article, versions, left, right }) {
-  const nav = articles
-    .map(({ file, drafts, edited }) => {
-      const tags = [...drafts.map((n) => `${n} 版`), ...(edited ? ['源文件已改'] : [])].join(' · ')
-      return `<a href="/?a=${encodeURIComponent(file)}"${file === article?.file ? ' aria-current="page"' : ''}>${esc(titleOf(readFileSync(abs(file), 'utf8'), file))}<small>${esc(tags)}</small><small>${esc(file)}</small></a>`
-    })
-    .join('')
-  let body = '<p class="empty">还没有改稿</p>'
+  const items = articles.map(({ file, drafts, edited }) => ({
+    file,
+    title: titleOf(readFileSync(abs(file), 'utf8'), file),
+    tags: [...drafts.map((n) => `${n} 版`), ...(edited ? ['源文件已改'] : [])].join('，'),
+  }))
+  let body = `<p class="empty">还没有改稿<br><small>改稿放进 ${esc(toPosix(DRAFTS))}/ 后会自动出现</small></p>`
   let title = '润色对比'
   if (article) {
     const before = readVersion(article.file, left)
@@ -185,18 +329,20 @@ function renderPage({ articles, article, versions, left, right }) {
     const rows = diffArticle(before, after)
     title = titleOf(after, article.file)
     const n = rows.filter((r) => r.type !== 'same' && r.type !== 'move-from').length
+    const off = n ? '' : ' disabled'
     const menu = (key, label, value) =>
-      `<label>${label} <select data-key="${key}">${versions.map((v) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(labelOf(v))}</option>`).join('')}</select></label>`
-    body = `<div class="top"><h2>${esc(title)}</h2><div class="legend"><span class="d">左边有、右边没有</span><span class="a">右边新写</span><span class="m">挪了位置</span>${n} 段不同<label><input type="checkbox" id="only"> 只看改动</label></div><div class="pick">${menu('l', '左边', left)}${menu('r', '右边', right)}</div></div>${renderCheck(before, after)}${rows.map(renderRow).join('')}`
+      `<label><select data-key="${key}" aria-label="${label}">${versions.map((v) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(labelOf(v))}</option>`).join('')}</select></label>`
+    const nav = items
+      .map((x) => `<a href="/?a=${encodeURIComponent(x.file)}" title="${esc(x.file)}"${x.file === article.file ? ' aria-current="page"' : ''}>${esc(x.title)}<small>${esc(x.tags)}</small></a>`)
+      .join('')
+    const jump = items.map((x) => `<option value="${esc(x.file)}"${x.file === article.file ? ' selected' : ''}>${esc(x.title)}</option>`).join('')
+    body = `<nav aria-label="文章"><h1>${items.length} 篇文章</h1>${nav}</nav><main><div class="top"><select class="jump" aria-label="文章">${jump}</select><h2>${esc(title)}</h2>
+<div class="tools"><div class="steps"><button id="prev" type="button" aria-label="上一处改动" title="上一处（K）"${off}>↑</button><output>${n ? `${n} 处` : '没有改动'}</output><button id="next" type="button" aria-label="下一处改动" title="下一处（J）"${off}>↓</button></div>
+<label><input type="checkbox" id="only"> 只看改动</label><div class="key"><span style="--c:var(--del-bar)">删掉</span><span style="--c:var(--ins-bar)">新写</span><span style="--c:var(--move-bar)">挪动</span></div>${renderCheck(before, after)}</div>
+<div class="pick">${menu('l', '左边的版本', left)}${menu('r', '右边的版本', right)}</div></div><div class="sheet">${renderRows(rows)}</div></main>`
   }
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · 润色对比</title><style>${CSS}</style></head><body>
-<nav><h1>文章（${articles.length}）</h1>${nav}</nav><main>${body}</main><script>
-const box=document.getElementById('only'),KEY='polish-only';
-if(box){box.checked=localStorage.getItem(KEY)==='1';const f=()=>{document.body.classList.toggle('only',box.checked);localStorage.setItem(KEY,box.checked?'1':'0')};box.onchange=f;f()}
-document.querySelectorAll('select').forEach(s=>s.onchange=()=>{const u=new URL(location);u.searchParams.set('a',${JSON.stringify(article?.file ?? '').replace(/</g, '\\u003c')});document.querySelectorAll('select').forEach(x=>u.searchParams.set(x.dataset.key,x.value));location=u});
-const stamp=${JSON.stringify(stampOf({ articles, article })).replace(/</g, '\\u003c')};
-setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/api/state'+location.search);const s=await r.json();if(s.stamp!==stamp)location.reload()}catch{}},2000);
-</script></body></html>`
+  const page = JSON.stringify({ file: article?.file ?? '', stamp: stampOf({ articles, article }) }).replace(/</g, '\\u003c')
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · 润色对比</title><style>${CSS}</style></head><body>${body}<script>const PAGE=${page};${CLIENT}</script></body></html>`
 }
 
 /** 文章列表、版本或当前这篇的任何一版变了，值就变 */
@@ -215,7 +361,7 @@ const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost')
     if (req.method !== 'GET' || !['/', '/api/state'].includes(url.pathname)) return send(404, 'text/plain', 'Not found')
     const view = select(url.searchParams)
-    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', version: 2, root: ROOT, base: BASE, lan: LAN, stamp: stampOf(view) }))
+    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', version: 3, root: ROOT, base: BASE, lan: LAN, stamp: stampOf(view) }))
     return send(200, 'text/html', renderPage(view))
   } catch (err) {
     process.stderr.write(`${err.stack}\n`)
@@ -280,7 +426,7 @@ async function start() {
       const running = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(3000) })
         .then((r) => r.json())
         .catch(() => null)
-      if (running?.app === 'polish-diff' && running.version === 2 && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
+      if (running?.app === 'polish-diff' && running.version === 3 && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
     } else if (await tryListen(port)) return announce(port, '已启动')
   }
   throw new Error(`端口 ${FIRST_PORT}–${FIRST_PORT + MAX_PORT_TRIES - 1} 都被占用，请用 --port 指定一个空闲端口`)
