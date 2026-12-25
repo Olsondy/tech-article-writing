@@ -58,6 +58,14 @@ wechat:
 - `_wechat.md` 放在哪，如何保证不被发布。
 - 「阅读原文」链接格式：如 `https://example.com/post/<YYYY>/<slug>`。
 
+## 改稿对比
+
+- 博客自己有改稿预览或对比页时，写明启动命令和网址规则（没有就省略本节，用技能自带的 `polish-diff.mjs`）。
+
+## 素材来源
+
+- 文章常取材的项目，以及其中 ADR、工单、实测笔记的位置（没有就省略本节）。本机绝对路径和不公开的项目名不写在这里，写进不提交的 `.tech-writing/sources/README.md`。
+
 ## 交付检查
 
 - 检查命令（如 `pnpm check`、`pnpm build`），以及已知的、可以忽略的存量错误。
