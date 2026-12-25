@@ -1,18 +1,26 @@
 #!/usr/bin/env node
 /**
- * 润色对比页（本地小服务，只读）。在博客项目目录里运行，左边原文、右边改后，标出增删和挪动。
+ * 润色对比页（本地小服务，只读）。在博客项目目录里运行，任选两版并排，标出增删和挪动。
  *
- *   node <skill>/scripts/polish-diff.mjs [--open] [--article <路径>] [--base <git 版本>] [--port 4330] [--host] [--root <项目根>]
+ * 改稿放在 .tech-writing/drafts/<名字>/<文章原路径>，一个名字一版（如 agy、claude），源文件保持不动。
+ *
+ * 启动：
+ *   node <skill>/scripts/polish-diff.mjs [--open] [--article <路径>] [--draft <名字>] [--base <git 版本>] [--port 4330] [--host] [--root <项目根>]
  *     --open     启动后在浏览器打开
- *     --article  打开时直接选中这篇
- *     --base     原文取自哪个版本；不传时用当前分支从默认分支分出来的位置，在默认分支上就是最新提交
+ *     --article  打开时直接选中这篇（源文件路径）
+ *     --draft    打开时右边显示哪一版；不传时取最近更新的一版
+ *     --base     源文件被直接改过时，改之前的内容取自哪个版本；不传时用当前分支从默认分支分出来的位置
  *     --host     允许局域网访问（同一网络的人都能看到未发布的改稿）；不传只监听 127.0.0.1
  *
- * 列出工作区里相对原文改过的 .md / .mdx。每次打开都重新计算，文件一变页面自动刷新。
- * 端口上已有同一项目、同一原文版本的对比页时直接复用；被别的程序占用时自动换下一个端口。
+ * 采用某一版（作者确认后才执行）：覆盖源文件并删掉这份改稿，其他版本保留
+ *   node <skill>/scripts/polish-diff.mjs apply <文章路径> --draft <名字> [--force]
+ *   源文件在改稿之后又改过时会拒绝，避免覆盖作者的修改；确认要覆盖再加 --force
+ *
+ * 每次打开都重新计算，文件一变页面自动刷新。端口上已有同一项目的对比页时直接复用；被占用时自动换下一个端口。
  */
 import { execFile, execFileSync } from 'node:child_process'
-import { readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
 import os from 'node:os'
@@ -30,9 +38,12 @@ const ROOT = findRoot(argValue('--root', process.cwd()))
 const LAN = args.includes('--host')
 const FIRST_PORT = Number(argValue('--port', 4330))
 const MAX_PORT_TRIES = 10
+const DRAFTS = path.join('.tech-writing', 'drafts')
+const SOURCE = 'source'
+const BEFORE = 'before'
 
 const fail = (message) => {
-  process.stderr.write(`对比页启动失败：${message}\n`)
+  process.stderr.write(`失败：${message}\n`)
   process.exit(1)
 }
 
@@ -64,16 +75,66 @@ function resolveBase() {
 const BASE = resolveBase()
 const SCAN = loadProject(ROOT).wechat.scanDirs
 
-/** 相对原文改过的文章。扫描目录之外的 Markdown（README 等）排在后面 */
-function changedFiles() {
-  const inScan = (f) => SCAN.some((d) => f.startsWith(d.replace(/\/?$/, '/')))
-  return git('diff', '--name-only', '-z', '--no-renames', '--diff-filter=M', BASE, '--', '*.md', '*.mdx')
-    .split('\0')
-    .filter(Boolean)
-    .sort((a, b) => inScan(b) - inScan(a) || b.localeCompare(a))
+const abs = (f) => path.join(ROOT, f)
+const mtime = (f) => statSync(abs(f)).mtimeMs
+const toPosix = (f) => f.split(path.sep).join('/')
+const draftPath = (name, f) => path.join(DRAFTS, name, f)
+
+function walk(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(dir, e.name)
+    if (e.isDirectory()) return walk(full)
+    return e.isFile() && /\.mdx?$/.test(e.name) ? [full] : []
+  })
 }
 
-const readPair = (f) => ({ before: git('show', `${BASE}:${f}`), after: readFileSync(path.join(ROOT, f), 'utf8') })
+/** 有改稿的文章 → 各版名字，最近更新的在前 */
+function findDrafts() {
+  const map = new Map()
+  const top = abs(DRAFTS)
+  if (!existsSync(top)) return map
+  for (const e of readdirSync(top, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue
+    for (const full of walk(path.join(top, e.name))) {
+      const f = toPosix(path.relative(path.join(top, e.name), full))
+      if (existsSync(abs(f))) map.set(f, [...(map.get(f) ?? []), e.name])
+    }
+  }
+  for (const [f, names] of map) names.sort((a, b) => mtime(draftPath(b, f)) - mtime(draftPath(a, f)))
+  return map
+}
+
+/** 源文件被直接改过的文章 */
+const editedSources = () =>
+  new Set(git('diff', '--name-only', '-z', '--no-renames', '--diff-filter=M', BASE, '--', '*.md', '*.mdx').split('\0').filter(Boolean))
+
+/** 列表：每篇有哪些版本可看。扫描目录之外的 Markdown（README 等）排在后面 */
+function listArticles() {
+  const drafts = findDrafts()
+  const edited = editedSources()
+  const inScan = (f) => SCAN.some((d) => f.startsWith(d.replace(/\/?$/, '/')))
+  return [...new Set([...drafts.keys(), ...edited])]
+    .filter((f) => existsSync(abs(f)))
+    .sort((a, b) => drafts.has(b) - drafts.has(a) || inScan(b) - inScan(a) || b.localeCompare(a))
+    .map((file) => ({ file, drafts: drafts.get(file) ?? [], edited: edited.has(file) }))
+}
+
+const versionsOf = (a) => [...(a.edited ? [BEFORE] : []), SOURCE, ...a.drafts.map((n) => `draft:${n}`)]
+const labelOf = (v) => ({ [BEFORE]: `改动前（${BASE.slice(0, 7)}）`, [SOURCE]: '原文（源文件）' })[v] ?? `${v.slice(6)} 版`
+const readVersion = (f, v) =>
+  v === BEFORE ? git('show', `${BASE}:${f}`) : readFileSync(abs(v === SOURCE ? f : draftPath(v.slice(6), f)), 'utf8')
+
+/** 从地址参数定出看哪篇、左右各是哪一版；只接受列表里有的，其余回到默认 */
+function select(params) {
+  const articles = listArticles()
+  const article = articles.find((a) => a.file === params.get('a')) ?? articles[0]
+  if (!article) return { articles }
+  const versions = versionsOf(article)
+  const pick = (key, fallback) => (versions.includes(params.get(key)) ? params.get(key) : fallback)
+  const hasDraft = article.drafts.length > 0
+  return { articles, article, versions, left: pick('l', hasDraft ? SOURCE : BEFORE), right: pick('r', hasDraft ? `draft:${article.drafts[0]}` : SOURCE) }
+}
+
 const titleOf = (raw, f) => raw.match(/^title:\s*(.+)$/m)?.[1].trim().replace(/^(['"])(.*)\1$/, '$2') || path.basename(f)
 
 const side = (parts, key, tag) =>
@@ -105,32 +166,45 @@ main{padding:0 20px 60px;max-width:1500px;width:100%}.top{position:sticky;top:0;
 .same>div{color:#6b7480}.change>div:first-child,.remove>div:first-child{border-color:#d92d20}.change>div:last-child,.add>div:last-child{border-color:#12873d}
 .move-from>div:first-child,.move-to>div:last-child{border-color:#2563eb;background:#e3edff}.heading>div{font-size:18px;font-weight:600}.code>div,.meta>div{font:13px/1.7 Menlo,Consolas,monospace}
 i{display:block;font-style:normal;font-size:13px;font-weight:600;color:#1d4ed8}del,.d{background:#ffb8b0;color:#7a130b}del{text-decoration:line-through}ins,.a{background:#9be8b0;color:#06421b;text-decoration:none}.m{background:#c7dbff;color:#1d4ed8}
-body.only .same{display:none}.empty{margin-top:20vh;text-align:center;color:#5b6570}
+body.only .same{display:none}select{font:inherit;padding:2px 6px;border:1px solid #c5ccd3;border-radius:6px;background:#fff}.pick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:8px;font-size:14px}
+.empty{margin-top:20vh;text-align:center;color:#5b6570}
 @media(max-width:900px){body{display:block}nav{position:static;height:auto;max-height:35vh;border:0}main{padding:0 12px 40px}.top{position:static}.row{grid-template-columns:1fr;gap:3px}.row>.none,.same>div:last-child{display:none}}`
 
-function renderPage(files, current) {
-  const nav = files
-    .map((f) => `<a href="/?a=${encodeURIComponent(f)}"${f === current ? ' aria-current="page"' : ''}>${esc(titleOf(readFileSync(path.join(ROOT, f), 'utf8'), f))}<small>${esc(f)}</small></a>`)
+function renderPage({ articles, article, versions, left, right }) {
+  const nav = articles
+    .map(({ file, drafts, edited }) => {
+      const tags = [...drafts.map((n) => `${n} 版`), ...(edited ? ['源文件已改'] : [])].join(' · ')
+      return `<a href="/?a=${encodeURIComponent(file)}"${file === article?.file ? ' aria-current="page"' : ''}>${esc(titleOf(readFileSync(abs(file), 'utf8'), file))}<small>${esc(tags)}</small><small>${esc(file)}</small></a>`
+    })
     .join('')
-  let body = '<p class="empty">没有改动过的文章</p>'
+  let body = '<p class="empty">还没有改稿</p>'
   let title = '润色对比'
-  if (current) {
-    const { before, after } = readPair(current)
+  if (article) {
+    const before = readVersion(article.file, left)
+    const after = readVersion(article.file, right)
     const rows = diffArticle(before, after)
-    title = titleOf(after, current)
+    title = titleOf(after, article.file)
     const n = rows.filter((r) => r.type !== 'same' && r.type !== 'move-from').length
-    body = `<div class="top"><h2>${esc(title)}</h2><div class="legend"><span class="d">删掉</span><span class="a">新写</span><span class="m">挪了位置</span>${n} 段有改动<label><input type="checkbox" id="only"> 只看改动</label></div></div>${renderCheck(before, after)}${rows.map(renderRow).join('')}`
+    const menu = (key, label, value) =>
+      `<label>${label} <select data-key="${key}">${versions.map((v) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(labelOf(v))}</option>`).join('')}</select></label>`
+    body = `<div class="top"><h2>${esc(title)}</h2><div class="legend"><span class="d">左边有、右边没有</span><span class="a">右边新写</span><span class="m">挪了位置</span>${n} 段不同<label><input type="checkbox" id="only"> 只看改动</label></div><div class="pick">${menu('l', '左边', left)}${menu('r', '右边', right)}</div></div>${renderCheck(before, after)}${rows.map(renderRow).join('')}`
   }
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · 润色对比</title><style>${CSS}</style></head><body>
-<nav><h1>改过的文章（${files.length}）</h1>${nav}</nav><main>${body}</main><script>
+<nav><h1>文章（${articles.length}）</h1>${nav}</nav><main>${body}</main><script>
 const box=document.getElementById('only'),KEY='polish-only';
 if(box){box.checked=localStorage.getItem(KEY)==='1';const f=()=>{document.body.classList.toggle('only',box.checked);localStorage.setItem(KEY,box.checked?'1':'0')};box.onchange=f;f()}
-let stamp=${JSON.stringify(stampOf(files, current))};
-setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/api/state?a='+encodeURIComponent(${JSON.stringify(current ?? '').replace(/</g, '\\u003c')}));const s=await r.json();if(s.stamp!==stamp)location.reload()}catch{}},2000);
+document.querySelectorAll('select').forEach(s=>s.onchange=()=>{const u=new URL(location);u.searchParams.set('a',${JSON.stringify(article?.file ?? '').replace(/</g, '\\u003c')});document.querySelectorAll('select').forEach(x=>u.searchParams.set(x.dataset.key,x.value));location=u});
+const stamp=${JSON.stringify(stampOf({ articles, article })).replace(/</g, '\\u003c')};
+setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/api/state'+location.search);const s=await r.json();if(s.stamp!==stamp)location.reload()}catch{}},2000);
 </script></body></html>`
 }
 
-const stampOf = (files, current) => `${files.length}:${current ? statSync(path.join(ROOT, current)).mtimeMs : 0}`
+/** 文章列表、版本或当前这篇的任何一版变了，值就变 */
+function stampOf({ articles, article }) {
+  const list = articles.map((a) => `${a.file}|${a.edited}|${[...a.drafts].sort()}`).join('\n')
+  const times = article ? [article.file, ...[...article.drafts].sort().map((n) => draftPath(n, article.file))].map(mtime) : []
+  return createHash('sha1').update(`${list}\n${times}`).digest('hex')
+}
 
 const server = createServer((req, res) => {
   const send = (code, type, text) => {
@@ -140,12 +214,9 @@ const server = createServer((req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost')
     if (req.method !== 'GET' || !['/', '/api/state'].includes(url.pathname)) return send(404, 'text/plain', 'Not found')
-    const files = changedFiles()
-    const wanted = url.searchParams.get('a')
-    // 只允许读改动列表里的文件
-    const current = files.includes(wanted) ? wanted : files[0]
-    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', root: ROOT, base: BASE, lan: LAN, stamp: stampOf(files, files.includes(wanted) ? wanted : files[0]) }))
-    return send(200, 'text/html', renderPage(files, current))
+    const view = select(url.searchParams)
+    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', version: 2, root: ROOT, base: BASE, lan: LAN, stamp: stampOf(view) }))
+    return send(200, 'text/html', renderPage(view))
   } catch (err) {
     process.stderr.write(`${err.stack}\n`)
     return send(500, 'text/plain', `对比页出错：${err.message}`)
@@ -158,17 +229,22 @@ function openUrl(url) {
   execFile(cmd, cmdArgs, () => {})
 }
 
+const toRel = (target) => toPosix(path.relative(ROOT, path.resolve(process.cwd(), target)))
+
 function announce(port, state) {
   const target = argValue('--article', null)
-  const rel = target && path.relative(ROOT, path.resolve(process.cwd(), target)).split(path.sep).join('/')
-  if (rel && !changedFiles().includes(rel)) process.stderr.write(`这篇相对原文没有改动，或不在 git 里：${rel}\n`)
-  const query = rel ? `/?a=${encodeURIComponent(rel)}` : '/'
+  const rel = target && toRel(target)
+  const article = rel && listArticles().find((a) => a.file === rel)
+  if (rel && !article) process.stderr.write(`这篇还没有改稿，源文件也没有改动：${rel}\n`)
+  const draft = argValue('--draft', null)
+  if (article && draft && !article.drafts.includes(draft)) process.stderr.write(`这篇没有 ${draft} 版\n`)
+  const query = article ? `/?a=${encodeURIComponent(rel)}${article.drafts.includes(draft) ? `&r=${encodeURIComponent(`draft:${draft}`)}` : ''}` : '/'
   const local = `http://127.0.0.1:${port}${query}`
   process.stdout.write(`润色对比页${state}：${local}\n`)
   if (LAN)
     for (const net of Object.values(os.networkInterfaces()).flat())
       if (net.family === 'IPv4' && !net.internal) process.stdout.write(`局域网：http://${net.address}:${port}${query}\n`)
-  process.stdout.write(`原文版本：${BASE.slice(0, 7)}\n`)
+  process.stdout.write(`改稿目录：${DRAFTS}\n`)
   if (args.includes('--open')) openUrl(local)
 }
 
@@ -204,10 +280,25 @@ async function start() {
       const running = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(3000) })
         .then((r) => r.json())
         .catch(() => null)
-      if (running?.app === 'polish-diff' && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
+      if (running?.app === 'polish-diff' && running.version === 2 && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
     } else if (await tryListen(port)) return announce(port, '已启动')
   }
   throw new Error(`端口 ${FIRST_PORT}–${FIRST_PORT + MAX_PORT_TRIES - 1} 都被占用，请用 --port 指定一个空闲端口`)
 }
 
-start().catch((err) => fail(err.message))
+/** 采用某一版：覆盖源文件，删掉这份改稿 */
+function apply() {
+  const target = args[1]
+  const name = argValue('--draft', null)
+  if (!target || target.startsWith('--') || !name) fail('用法: polish-diff.mjs apply <文章路径> --draft <名字> [--force]')
+  const rel = toRel(target)
+  if (!findDrafts().get(rel)?.includes(name)) fail(`没有找到 ${name} 版改稿：${rel}`)
+  const draft = draftPath(name, rel)
+  if (mtime(rel) > mtime(draft) && !args.includes('--force')) fail(`源文件在这份改稿之后又改过，先确认要不要覆盖：${rel}`)
+  copyFileSync(abs(draft), abs(rel))
+  rmSync(abs(draft))
+  process.stdout.write(`已采用 ${name} 版：${rel}\n`)
+}
+
+if (args[0] === 'apply') apply()
+else start().catch((err) => fail(err.message))
