@@ -75,15 +75,16 @@
 
 ```text
 src/content/blog/2026/demo.md                          # 源文件，保持原文
-.tech-writing/drafts/claude/src/content/blog/2026/demo.md
-.tech-writing/drafts/agy/src/content/blog/2026/demo.md
+.tech-writing/drafts/main/src/content/blog/2026/demo.md   # 最终版，主对话写
+.tech-writing/drafts/agy/src/content/blog/2026/demo.md    # agy 受委派出的一版
 ```
 
-- `<名字>` 由写改稿的 agent 自己填，对比页按文件夹名显示：
-  - 用**工具名**，不用模型名：Claude Code 写 `claude`，Antigravity CLI 写 `agy`，Codex 写 `codex`。在 agy 里选了 Claude 模型，仍写 `agy`。
+- `<名字>` 看角色，不看自己是哪个 agent：
+  - **主对话**（直接和作者沟通、对交付负责的那个）写 `main`，即最终版。换成别的 agent 做主对话，或新开一个对话，都接着改 `main`，不用自己的工具名另建一版。`main` 可能有作者已认可的内容，动手前先读一遍，不从头覆盖。
+  - **受委派出方案的 agent** 用工具名，不用模型名：Antigravity CLI 写 `agy`，Codex 写 `codex`，Claude Code 写 `claude`。在 agy 里选了 Claude 模型，仍写 `agy`。委派时要在任务里写明这个名字，对方才知道自己不是主对话。
   - 作者指定了名字就用指定的，例如比较不同模型时用 `agy-helium`。只用字母、数字、`-`、`_`、`.`。
   - 自己名下已有这篇的改稿时，继续修改就改原来那份；重新出一版则加序号（`agy-2`），不覆盖旧的。
-- 始终以源文件为原文起草，**不读其他版本的改稿**，除非作者要求合并。
+- 受委派的 agent 始终以源文件为原文起草，**不读其他版本的改稿**。主对话可以把选中的那版复制到 `main/` 再调整，原来那版不动。
 - 第一次使用时确认 `.gitignore` 里有 `.tech-writing/drafts/`，没有就补上。
 - 作者明确说「直接改源文件」时才跳过改稿。错别字、日期这类作者点名要修的错误，直接改源文件。
 - 作者选定某一版后再采用，会覆盖源文件并删掉这份改稿，其他版本保留：
