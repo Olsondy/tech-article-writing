@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A skill for AI coding assistants (Claude Code, Codex and others) that works inside a static blog repository. It writes technical articles, reviews and rewrites old posts, sorts content by where it belongs, and turns blog posts into WeChat Official Account versions that you can preview, check and send to the draft box from a local workbench.
+A skill for AI coding assistants (Claude Code, Codex and others) that works inside a static blog repository. It writes technical articles, reviews, rewrites and polishes old posts so the Chinese reads naturally, sorts content by where it belongs, and turns blog posts into WeChat Official Account versions that you can preview, check and send to the draft box from a local workbench.
 
 It works with any static blog, such as Astro, Hugo, Hexo or VitePress. Project-specific rules are generated into the blog's own `.tech-writing/` directory on first use, so the skill itself is not tied to any blog. The skill's instructions and the workbench UI are in Chinese.
 
@@ -11,8 +11,9 @@ It works with any static blog, such as Astro, Hugo, Hexo or VitePress. Project-s
 | Path | Description |
 | --- | --- |
 | `SKILL.md` | Entry point: working modes, hard rules, content sorting, workflow |
-| `references/` | Default writing style, project profile template, WeChat rules |
+| `references/` | Default writing style, polishing rules, project profile template, WeChat rules |
 | `scripts/` | WeChat workbench and single-file preview (Node.js) |
+| `third_party/` | Sources and licenses of adapted material |
 | `.env.example` | Template for WeChat credentials |
 
 ## Installation
@@ -48,3 +49,7 @@ They are stored in your home directory at `~/.config/tech-article-writing/.env`,
 Do not put real credentials in `.env.example` itself.
 
 For how to get the AppID and AppSecret, the IP whitelist, and using more than one account, see [`references/wechat.md`](references/wechat.md) (Chinese).
+
+## License
+
+[MIT](LICENSE). The polishing rules are adapted from [qu-ai-wei](https://github.com/LifelongLazyLearner/qu-ai-wei) (MIT, © 2026 @LifelongLazyLearner); see [`third_party/qu-ai-wei`](third_party/qu-ai-wei/README.md).
