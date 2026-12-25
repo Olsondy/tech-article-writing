@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个给 AI 编程助手（Claude Code、Codex 等）用的技能：在静态博客仓库里写技术文章、审校和改写旧文、给内容分流，并把博客文章改写成微信公众号版本，在本地工作台里预览、检查并发送到草稿箱。
+一个给 AI 编程助手（Claude Code、Codex 等）用的技能：在静态博客仓库里写技术文章、审校、改写和润色旧文（去 AI 味）、给内容分流，并把博客文章改写成微信公众号版本，在本地工作台里预览、检查并发送到草稿箱。
 
 适用于 Astro、Hugo、Hexo、VitePress 等任意静态博客。项目相关的规则由技能在第一次使用时生成到博客仓库的 `.tech-writing/` 目录里，技能本身不绑定任何博客。
 
@@ -11,8 +11,9 @@
 | 路径 | 内容 |
 | --- | --- |
 | `SKILL.md` | 技能入口：工作模式、红线、内容分流、执行流程 |
-| `references/` | 默认写作风格、项目档案模板、公众号同步规则 |
+| `references/` | 默认写作风格、润色规则、项目档案模板、公众号同步规则 |
 | `scripts/` | 公众号工作台与单文件预览（Node.js） |
+| `third_party/` | 改编内容的来源与许可证 |
 | `.env.example` | 公众号凭据模板 |
 
 ## 安装
@@ -48,3 +49,7 @@ cd tech-article-writing && npm install
 不要直接在 `.env.example` 里填写真实凭据。
 
 AppID、AppSecret 的获取方式，IP 白名单，以及多个公众号的配置，见 [`references/wechat.md`](references/wechat.md)。
+
+## 许可证
+
+[MIT](LICENSE)。润色规则改编自 [qu-ai-wei](https://github.com/LifelongLazyLearner/qu-ai-wei)（MIT，© 2026 @LifelongLazyLearner），详见 [`third_party/qu-ai-wei`](third_party/qu-ai-wei/README.md)。
