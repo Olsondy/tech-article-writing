@@ -12,7 +12,7 @@ It works with any static blog, such as Astro, Hugo, Hexo or VitePress. Project-s
 | --- | --- |
 | `SKILL.md` | Entry point: working modes, hard rules, content sorting, workflow |
 | `references/` | Default writing style, polishing rules, project profile template, WeChat rules |
-| `scripts/` | WeChat workbench and single-file preview (Node.js) |
+| `scripts/` | WeChat workbench, single-file preview and side-by-side polish comparison (Node.js) |
 | `third_party/` | Sources and licenses of adapted material |
 | `.env.example` | Template for WeChat credentials |
 
