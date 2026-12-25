@@ -2,13 +2,14 @@
 /**
  * 润色对比页（本地小服务，只读）。在博客项目目录里运行，任选两版并排，标出增删和挪动。
  *
- * 改稿放在 .tech-writing/drafts/<名字>/<文章原路径>，一个名字一版（如 agy、claude），源文件保持不动。
+ * 改稿放在 .tech-writing/drafts/<名字>/<文章原路径>，一个名字一版，源文件保持不动。
+ * main 是主对话写的最终版，其他名字是各个 agent 出的方案（如 agy、codex）。
  *
  * 启动：
  *   node <skill>/scripts/polish-diff.mjs [--open] [--article <路径>] [--draft <名字>] [--base <git 版本>] [--port 4330] [--host] [--root <项目根>]
  *     --open     启动后在浏览器打开
  *     --article  打开时直接选中这篇（源文件路径）
- *     --draft    打开时右边显示哪一版；不传时取最近更新的一版
+ *     --draft    打开时右边显示哪一版；不传时取 main，没有 main 就取最近更新的一版
  *     --base     源文件被直接改过时，改之前的内容取自哪个版本；不传时用当前分支从默认分支分出来的位置
  *     --host     允许局域网访问（同一网络的人都能看到未发布的改稿）；不传只监听 127.0.0.1
  *
@@ -39,6 +40,8 @@ const LAN = args.includes('--host')
 const FIRST_PORT = Number(argValue('--port', 4330))
 const MAX_PORT_TRIES = 10
 const DRAFTS = path.join('.tech-writing', 'drafts')
+const FINAL = 'main'
+const draftLabel = (name) => (name === FINAL ? '最终版' : name)
 const SOURCE = 'source'
 const BEFORE = 'before'
 
@@ -88,7 +91,7 @@ function walk(dir) {
   })
 }
 
-/** 有改稿的文章 → 各版名字，最近更新的在前 */
+/** 有改稿的文章 → 各版名字，最终版在前，其余最近更新的在前 */
 function findDrafts() {
   const map = new Map()
   const top = abs(DRAFTS)
@@ -100,7 +103,7 @@ function findDrafts() {
       if (existsSync(abs(f))) map.set(f, [...(map.get(f) ?? []), e.name])
     }
   }
-  for (const [f, names] of map) names.sort((a, b) => mtime(draftPath(b, f)) - mtime(draftPath(a, f)))
+  for (const [f, names] of map) names.sort((a, b) => (b === FINAL) - (a === FINAL) || mtime(draftPath(b, f)) - mtime(draftPath(a, f)))
   return map
 }
 
@@ -120,7 +123,7 @@ function listArticles() {
 }
 
 const versionsOf = (a) => [...(a.edited ? [BEFORE] : []), SOURCE, ...a.drafts.map((n) => `draft:${n}`)]
-const labelOf = (v) => ({ [BEFORE]: `改动前（${BASE.slice(0, 7)}）`, [SOURCE]: '原文（源文件）' })[v] ?? `${v.slice(6)} 版`
+const labelOf = (v) => ({ [BEFORE]: `改动前（${BASE.slice(0, 7)}）`, [SOURCE]: '原文（源文件）' })[v] ?? draftLabel(v.slice(6))
 const readVersion = (f, v) =>
   v === BEFORE ? git('show', `${BASE}:${f}`) : readFileSync(abs(v === SOURCE ? f : draftPath(v.slice(6), f)), 'utf8')
 
@@ -319,7 +322,7 @@ function renderPage({ articles, article, versions, left, right }) {
   const items = articles.map(({ file, drafts, edited }) => ({
     file,
     title: titleOf(readFileSync(abs(file), 'utf8'), file),
-    tags: [...drafts.map((n) => `${n} 版`), ...(edited ? ['源文件已改'] : [])].join('，'),
+    tags: [...drafts.map(draftLabel), ...(edited ? ['源文件已改'] : [])].join('，'),
   }))
   let body = `<p class="empty">还没有改稿<br><small>改稿放进 ${esc(toPosix(DRAFTS))}/ 后会自动出现</small></p>`
   let title = '润色对比'
@@ -361,7 +364,7 @@ const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost')
     if (req.method !== 'GET' || !['/', '/api/state'].includes(url.pathname)) return send(404, 'text/plain', 'Not found')
     const view = select(url.searchParams)
-    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', version: 3, root: ROOT, base: BASE, lan: LAN, stamp: stampOf(view) }))
+    if (url.pathname === '/api/state') return send(200, 'application/json', JSON.stringify({ app: 'polish-diff', version: 4, root: ROOT, base: BASE, lan: LAN, stamp: stampOf(view) }))
     return send(200, 'text/html', renderPage(view))
   } catch (err) {
     process.stderr.write(`${err.stack}\n`)
@@ -426,7 +429,7 @@ async function start() {
       const running = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(3000) })
         .then((r) => r.json())
         .catch(() => null)
-      if (running?.app === 'polish-diff' && running.version === 3 && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
+      if (running?.app === 'polish-diff' && running.version === 4 && running.root === ROOT && running.base === BASE && (running.lan || !LAN)) return announce(port, '已在运行')
     } else if (await tryListen(port)) return announce(port, '已启动')
   }
   throw new Error(`端口 ${FIRST_PORT}–${FIRST_PORT + MAX_PORT_TRIES - 1} 都被占用，请用 --port 指定一个空闲端口`)
